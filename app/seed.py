@@ -26,18 +26,21 @@ SEED = {
         ("R3", "王教授", 3),
         ("R4", "赵教授", 3),
     ],
-    # order_no, manuscript, reviewer, initial status, kind
+    # order_no, manuscript, reviewer, initial status, kind, review text
+    # (only the submitted order carries text; claimed/pending ones have none)
     "assignments": [
-        ("ORD-001", "M1", "R1", "submitted", "original"),
-        ("ORD-002", "M1", "R2", "claimed", "original"),
-        ("ORD-003", "M2", "R1", "claimed", "original"),
-        ("ORD-004", "M2", "R3", "pending", "original"),
-        ("ORD-005", "M3", "R2", "pending", "original"),
-        ("ORD-006", "M3", "R4", "pending", "original"),
-        ("ORD-007", "M4", "R3", "pending", "original"),
-        ("ORD-008", "M4", "R4", "pending", "original"),
-        ("ORD-009", "M5", "R1", "pending", "original"),
-        ("ORD-010", "M5", "R3", "pending", "original"),
+        ("ORD-001", "M1", "R1", "submitted", "original",
+         "选题切中匿名评审的算法难点，但最大流建模一节缺少与贪心方案的对比实验，"
+         "建议补充小规模实例上的求解时间与分配质量对比，并明确复杂度分析的假设条件。"),
+        ("ORD-002", "M1", "R2", "claimed", "original", None),
+        ("ORD-003", "M2", "R1", "claimed", "original", None),
+        ("ORD-004", "M2", "R3", "pending", "original", None),
+        ("ORD-005", "M3", "R2", "pending", "original", None),
+        ("ORD-006", "M3", "R4", "pending", "original", None),
+        ("ORD-007", "M4", "R3", "pending", "original", None),
+        ("ORD-008", "M4", "R4", "pending", "original", None),
+        ("ORD-009", "M5", "R1", "pending", "original", None),
+        ("ORD-010", "M5", "R3", "pending", "original", None),
     ],
     "forbidden": [
         # R1 reviewed M2 for a related venue: already conflicted
@@ -70,11 +73,12 @@ def seed() -> None:
             " VALUES (?, ?, ?, ?)",
             [(r, m, reason, now) for r, m, reason in SEED["forbidden"]],
         )
-        for no, m, r, status, kind in SEED["assignments"]:
+        for no, m, r, status, kind, review_text in SEED["assignments"]:
             conn.execute(
-                "INSERT INTO assignments(order_no, manuscript_id, reviewer_id, status, kind, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (no, m, r, status, kind, now, now),
+                "INSERT INTO assignments(order_no, manuscript_id, reviewer_id, status, kind,"
+                " review_text, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (no, m, r, status, kind, review_text, now, now),
             )
             conn.execute(
                 "INSERT INTO order_numbers(no, status, assignment_id, created_at) VALUES (?, 'in_use', NULL, ?)",

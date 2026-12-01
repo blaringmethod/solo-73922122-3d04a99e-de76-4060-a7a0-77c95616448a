@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import os
 from contextlib import asynccontextmanager
+from typing import List
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from . import service
+from . import responses, service
 from .db import init_db
 from .seed import seed
 
@@ -20,12 +21,14 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="匿名审稿换审接口",
-    version="1.0.0",
+    title="匿名审稿换审与答复单接口",
+    version="1.1.0",
     lifespan=lifespan,
     description=(
         "评审人身份暴露后：登记回避 -> 原评阅立即作废 -> 异步求解补派。"
-        " 每稿两人、同人不重派；补派先最小化全批缺评，再尽量保留未领原单。"
+        " 每稿两人、同人不重派；补派先最小化全批缺评，再尽量保留未领原单。\n\n"
+        "编辑还可按稿号向作者发出匿名答复单：有效且有文字的已交评阅从 1 编号，"
+        "作者凭答复单号查看意见并逐条答复；回避生效后相关条目自动标为撤回。"
     ),
 )
 
@@ -47,6 +50,12 @@ class ClaimIn(BaseModel):
     order_no: str
 
 
+class SubmitIn(BaseModel):
+    order_no: str
+    # 评阅意见正文；留空也允许交回，但不会进入答复单
+    review_text: str = ""
+
+
 class DispatchIn(BaseModel):
     manuscript_id: str
     reviewer_id: str
@@ -55,6 +64,21 @@ class DispatchIn(BaseModel):
 class QuotaIn(BaseModel):
     reviewer_id: str
     quota: int = Field(..., ge=0)
+
+
+class SheetIssueIn(BaseModel):
+    manuscript_id: str = Field(..., examples=["M1"])
+    # 交回评阅时编辑可附的一段意见
+    editor_note: str = ""
+
+
+class ReplyItemIn(BaseModel):
+    item_no: int = Field(..., ge=1)
+    content: str
+
+
+class ReplyBatchIn(BaseModel):
+    replies: List[ReplyItemIn] = Field(..., min_length=1)
 
 
 def _raise(exc: Exception) -> None:
@@ -110,10 +134,10 @@ def claim(body: ClaimIn) -> dict:
         _raise(exc)
 
 
-@app.post("/api/orders/submit", tags=["orders"], summary="交回一份已领评阅")
-def submit(body: ClaimIn) -> dict:
+@app.post("/api/orders/submit", tags=["orders"], summary="交回一份已领评阅（可带评阅文字）")
+def submit(body: SubmitIn) -> dict:
     try:
-        return service.submit_order(body.order_no)
+        return service.submit_order(body.order_no, body.review_text)
     except (LookupError, ValueError) as exc:
         _raise(exc)
 
@@ -131,6 +155,46 @@ def put_quota(body: QuotaIn) -> dict:
     try:
         return service.update_reviewer_quota(body.reviewer_id, body.quota)
     except (LookupError, ValueError) as exc:
+        _raise(exc)
+
+
+# ------------------------------------------------------- response sheets
+
+@app.post("/api/response-sheets", tags=["response-sheet"],
+          summary="编辑按稿号发答复单：有效且有文字的已交评阅从 1 编号")
+def issue_response_sheet(body: SheetIssueIn) -> dict:
+    try:
+        return responses.issue_sheet(body.manuscript_id, body.editor_note)
+    except (LookupError, ValueError) as exc:
+        _raise(exc)
+
+
+@app.get("/api/response-sheets", tags=["response-sheet"],
+         summary="编辑侧答复单台账（含评阅人/派单号，可选 manuscript_id 过滤）")
+def list_response_sheets(manuscript_id: str | None = None) -> dict:
+    try:
+        return responses.list_sheets(manuscript_id)
+    except LookupError as exc:
+        _raise(exc)
+
+
+@app.get("/api/response-sheets/{sheet_no}", tags=["response-sheet"],
+         summary="作者凭答复单号查意见（匿名：隐藏评阅人信息与派单号）")
+def get_response_sheet(sheet_no: str) -> dict:
+    try:
+        return responses.get_sheet_for_author(sheet_no)
+    except LookupError as exc:
+        _raise(exc)
+
+
+@app.post("/api/response-sheets/{sheet_no}/responses", tags=["response-sheet"],
+          summary="作者一次提交多条逐条答复（撤回项拒收，逐条返回结果）")
+def post_responses(sheet_no: str, body: ReplyBatchIn) -> dict:
+    try:
+        return responses.submit_responses(
+            sheet_no, [r.model_dump() for r in body.replies]
+        )
+    except LookupError as exc:
         _raise(exc)
 
 

@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS assignments (
     kind          TEXT NOT NULL DEFAULT 'original',
     -- id of the re-assignment job that created / voided this row
     job_id        INTEGER,
+    -- the actual review text handed back together with a submitted order;
+    -- only submitted orders with non-blank text become response-sheet items
+    review_text   TEXT,
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL,
     UNIQUE (manuscript_id, reviewer_id)
@@ -95,11 +98,44 @@ CREATE TABLE IF NOT EXISTS reassignment_jobs (
     created_at  TEXT NOT NULL,
     finished_at TEXT
 );
+
+-- 编辑按稿号发给作者的答复单（匿名外审意见 + 逐条答复回收）
+CREATE TABLE IF NOT EXISTS response_sheets (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    sheet_no      TEXT NOT NULL UNIQUE,          -- RS-001 起的单调高水位号
+    manuscript_id TEXT NOT NULL REFERENCES manuscripts(id),
+    editor_note   TEXT NOT NULL DEFAULT '',      -- 交回评阅时编辑可附的一段意见
+    created_at    TEXT NOT NULL
+);
+
+-- 发单瞬间的条目快照：item_no 从 1 起，永远指向发单时的那份评阅（assignment）
+CREATE TABLE IF NOT EXISTS response_sheet_items (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    sheet_id      INTEGER NOT NULL REFERENCES response_sheets(id),
+    item_no       INTEGER NOT NULL,              -- 该单内编号，从 1 起
+    assignment_id INTEGER NOT NULL REFERENCES assignments(id),
+    -- 发单时冻结的评阅文字；回避生效后对外不再展示，仅留存
+    review_text_snapshot TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    UNIQUE (sheet_id, item_no),
+    UNIQUE (sheet_id, assignment_id)
+);
+
+-- 作者答复：一条有效评阅在全库只入账一份，无论从哪张答复单递交
+CREATE TABLE IF NOT EXISTS author_responses (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    assignment_id INTEGER NOT NULL UNIQUE REFERENCES assignments(id),
+    sheet_id      INTEGER NOT NULL REFERENCES response_sheets(id),
+    item_no       INTEGER NOT NULL,              -- 递交时所在单上的条目号
+    content       TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
 """
 
-# Column added after the first schema cut; applied on startup when missing.
+# Columns added after the first schema cut; applied on startup when missing.
 MIGRATIONS = (
     "ALTER TABLE reassignment_jobs ADD COLUMN returned_baseline_json TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE assignments ADD COLUMN review_text TEXT",
 )
 
 
@@ -121,6 +157,9 @@ def init_db() -> None:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(reassignment_jobs)").fetchall()}
         if "returned_baseline_json" not in cols:
             conn.execute(MIGRATIONS[0])
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(assignments)").fetchall()}
+        if "review_text" not in cols:
+            conn.execute(MIGRATIONS[1])
     finally:
         conn.close()
 

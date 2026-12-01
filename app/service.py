@@ -253,18 +253,20 @@ def claim_order(order_no: str) -> Dict[str, Any]:
         return {"order_no": order_no, "status": "claimed", "reviewer_id": row["reviewer_id"]}
 
 
-def submit_order(order_no: str) -> Dict[str, Any]:
+def submit_order(order_no: str, review_text: str = "") -> Dict[str, Any]:
     with txn() as conn:
         row = conn.execute("SELECT id, status FROM assignments WHERE order_no = ?", (order_no,)).fetchone()
         if row is None:
             raise LookupError(f"order {order_no} not found")
         if row["status"] != "claimed":
             raise ValueError(f"order {order_no} is {row['status']}, only claimed orders can be submitted")
+        text = (review_text or "").strip()
+        ts = now()
         conn.execute(
-            "UPDATE assignments SET status = 'submitted', updated_at = ? WHERE id = ?",
-            (now(), row["id"]),
+            "UPDATE assignments SET status = 'submitted', review_text = ?, updated_at = ? WHERE id = ?",
+            (text, ts, row["id"]),
         )
-        return {"order_no": order_no, "status": "submitted"}
+        return {"order_no": order_no, "status": "submitted", "has_text": bool(text)}
 
 
 def dispatch_order(manuscript_id: str, reviewer_id: str) -> Dict[str, Any]:
@@ -325,6 +327,7 @@ def reset_database() -> Dict[str, Any]:
 
     with txn() as conn:
         for table in (
+            "author_responses", "response_sheet_items", "response_sheets",
             "recusals", "reassignment_jobs", "assignments", "order_numbers",
             "forbidden_pairs", "reviewers", "manuscripts", "batches",
         ):
@@ -334,7 +337,7 @@ def reset_database() -> Dict[str, Any]:
         ).fetchone():
             conn.execute("DELETE FROM sqlite_sequence")
     run_seed()
-    return {"status": "reseeded"}
+    return {"status": "reseeded", "message": "示例已重置；重置前发出的答复单全部失效"}
 
 
 # ----------------------------------------------------------------- views
@@ -349,7 +352,8 @@ def batch_status() -> Dict[str, Any]:
             "SELECT id, name, quota FROM reviewers ORDER BY id"
         ).fetchall()]
         assignments = [dict(r) for r in conn.execute(
-            "SELECT order_no, manuscript_id, reviewer_id, status, kind, job_id, updated_at"
+            "SELECT order_no, manuscript_id, reviewer_id, status, kind, job_id,"
+            " review_text, updated_at"
             " FROM assignments ORDER BY order_no"
         ).fetchall()]
         forbidden = [dict(r) for r in conn.execute(

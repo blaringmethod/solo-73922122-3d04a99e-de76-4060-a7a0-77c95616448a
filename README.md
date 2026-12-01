@@ -1,8 +1,11 @@
-# 匿名审稿换审服务（FastAPI + SQLite）
+# 匿名审稿换审与答复单服务（FastAPI + SQLite）
 
 评审人被作者认出后，编辑登记回避：该评阅人与该稿的派单立即作废（含已交回、
 且不再计数），系统异步求解补派。每稿固定两人评阅，同一稿不重复派给同一人，
 补派受评阅人在本批的评阅限额与禁配关系约束。
+
+在此基础上，编辑还可按稿号向作者发出**答复单**：把当时有效且有文字的外审意见
+匿名编号后发给作者，收回逐条答复；换审、回避后的编号与撤回规则见下。
 
 ## 一、做成的功能
 
@@ -17,6 +20,14 @@
 - `order_numbers` 单号台账：`in_use` / `returned`（旧号退回、不再发用）
 - `recusals` 回避登记及本次作废的单号
 - `reassignment_jobs` 换审作业及求解报告
+- `assignments.review_text` 交回时随单提交的评阅正文；只有 `submitted` 且
+  文字非空的评阅才会进入答复单（旧库启动时自动加列）
+- `response_sheets` 答复单：`RS-001` 起的单调高水位号，按稿号发出，可带一段
+  编辑附言 `editor_note`
+- `response_sheet_items` 发单瞬间的条目快照：单内 `item_no` 从 1 起，
+  外键指向发单时那份评阅（`assignments.id`），并冻结评阅文字
+- `author_responses` 作者逐条答复：`assignment_id` 上有唯一约束，一条有效
+  评阅在全库只入账一份，无论从哪张答复单递交
 
 ### 业务规则落地
 1. **回避即时生效**：登记 `(评阅人, 稿件)` 禁配，该对所有有效派单立即置
@@ -36,6 +47,30 @@
    生效前新领的单必然保留。SQLite 全部写操作走 `BEGIN IMMEDIATE`，
    配合 WAL，领取/交回与作业应用串行化且不阻塞读。
 
+### 答复单规则落地
+1. **按稿号发单**：`POST /api/response-sheets` 取该稿**当前有效**（`submitted`、
+   未作废）且**有非空文字**的评阅，按派单号排序后从 1 编号，逐行冻结快照；
+   没有可发意见时返回 409，未知稿号 404。答复单号 `RS-001` 起单调递增、
+   不复用。
+2. **作者匿名视图**：凭答复单号 `GET /api/response-sheets/{sheet_no}` 查意见，
+   响应中**不出现评阅人标识与派单号**（编辑侧台账接口才保留这些字段）。
+3. **逐条答复、批量办理**：作者可一次交多条；每条独立返回
+   `accepted` / `already_received` / `withdrawn` / `not_found` / `empty`，
+   撤回项与空内容拒收，其余照常入账。
+4. **同一意见只收一份**：答复按评阅（`assignment_id`）唯一，而不是按单。
+   同一有效意见即使从不同答复单递交，也只有先入账的一份生效，再交返回
+   `already_received` 并回显已收内容、入账时间与来源单号；并发首交由
+   `BEGIN IMMEDIATE` + 唯一索引兜底，实测 8 并发仅 1 份入账。
+5. **换审后可发新单**：新单按**当前**有效意见重新从 1 编号；已收答复随
+   **原意见**自动带入新单（在旧单上也同样可见）。旧单的条目号是发单时的
+   快照，始终指向发单时那份意见，不会因后续换审改指。
+6. **回避即撤回**：回避一生效，相关评阅变 `void`，**所有**答复单上的对应
+   条目立即标为 `withdrawn`，对作者和编辑都隐藏原文与已收答复（编辑台账
+   仍保留条目号/派单号/评阅人以便追溯）；对撤回项交答复一律拒收。
+7. **持久化与失效**：答复单、条目、答复都是普通表，进程重启后仍可查；
+   `POST /api/admin/reseed` 清空全部表并重置自增序列，旧答复单号随即失效
+   （查询/交答复均 404），新批次号段重新从 `RS-001` 起。
+
 ### 接口（启动后见 `/docs` 交互式试用）
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -45,10 +80,14 @@
 | POST | `/api/reassignments` | 启动换审作业（`delay_ms` 可模拟求解耗时），202 返回作业号 |
 | GET | `/api/reassignments/{id}` | 轮询作业：保留单号、新单、退回号、逐稿缺评 |
 | POST | `/api/orders/claim` | 领取未领单（校验状态、限额） |
-| POST | `/api/orders/submit` | 交回已领单 |
+| POST | `/api/orders/submit` | 交回已领单，body 可选 `review_text` 带评阅正文（无文字的交回不进答复单） |
 | POST | `/api/orders` | 手工加一条原派单（校验禁配/重复/限额） |
 | PUT | `/api/reviewers/quota` | 调整评阅人本批限额（构造场景用） |
-| POST | `/api/admin/reseed` | 清空并重新灌入示例批次 |
+| POST | `/api/response-sheets` | 编辑按稿号发答复单（可带 `editor_note` 附言）；有效且有文字的已交评阅从 1 编号 |
+| GET | `/api/response-sheets` | 编辑侧答复单台账（含评阅人/派单号，可选 `?manuscript_id=` 过滤） |
+| GET | `/api/response-sheets/{sheet_no}` | 作者凭单号查意见（匿名：无评阅人信息、无派单号；撤回项只显示编号+状态） |
+| POST | `/api/response-sheets/{sheet_no}/responses` | 作者批量提交逐条答复，逐条返回入账结果 |
+| POST | `/api/admin/reseed` | 清空并重新灌入示例批次（旧答复单随之失效） |
 | POST | `/api/admin/shutdown` | 关停本进程（无鉴权的内部/测试环境用） |
 
 ## 二、启动方式
@@ -84,6 +123,29 @@ REVIEW_DB_PATH=./data/reviews.db .venv/bin/python -m uvicorn app.main:app --port
 5. 补不齐演示：先 `PUT /api/reviewers/quota` 收紧限额，或对 M1 登记多条回避，
    再跑换审，报告里会出现 `"shortages": {"M1": 1}`。
 
+## 三·补、/docs 试答复单脚本（发单 → 回避 → 旧单迟交）
+
+种子里 `ORD-001`（R1→M1）已交回且带评阅文字，可直接发单。
+
+1. `POST /api/response-sheets`，body：`{"manuscript_id": "M1", "editor_note": "请逐条答复"}`
+   → 返回 `sheet_no: "RS-001"`，`items` 从 1 编号（编辑侧可见派单号/评阅人）。
+2. `GET /api/response-sheets/RS-001` → 作者视图：只有条目号、意见正文、附言，
+   响应里搜不到 `ORD-` / `R1`。
+3. `POST /api/response-sheets/RS-001/responses`，body：
+   `{"replies": [{"item_no": 1, "content": "已补充对比实验"}]}` → `accepted`；
+   再发一次同样请求 → `already_received` 并回显第一次的内容与来源单。
+4. 演示回避撤回：`POST /api/recusals`，body：
+   `{"reviewer_id": "R1", "manuscript_id": "M1", "reason": "身份暴露"}`，
+   再 `GET /api/response-sheets/RS-001` → 条目 1 只剩
+   `{"item_no": 1, "status": "withdrawn"}`，原文和已收答复都不可见；
+   此时对条目 1 交答复返回 `withdrawn` 拒收。
+5. 演示换审后新单与旧单迟交：`POST /api/reassignments`（`delay_ms: 0`），
+   补派单（`ORD-011`）先 `claim` 再带文字 `submit`；然后再次
+   `POST /api/response-sheets` 发 `RS-002`，条目按当前有效意见重新编号；
+   在**旧单 RS-001** 上对仍有效条目迟交答复，会得到 `already_received`
+   （若已在新单交过）或正常 `accepted`，答复在新旧单上随意见同步可见。
+6. `POST /api/admin/reseed` 后再访问 `RS-001` → 404，旧单失效。
+
 ## 四、测试与实测结果
 
 - 求解器单测（纯函数，8 个用例）：
@@ -97,12 +159,33 @@ REVIEW_DB_PATH=./data/reviews.db .venv/bin/python -m uvicorn app.main:app --port
   - C 全员禁配导致 M1 缺 1：报告逐稿缺评、不产生新单，手工派单仍被
     禁配/重复规则拦截（5 项）
   - D 限额拦截、重复领取 409、未知单号/评阅人 404（5 项）
+- 答复单端到端场景（需先起服务）：
+  `python -I tests/e2e_response_sheets.py` —— **49/49 项检查通过**，四个场景：
+  - E 发单编号、作者匿名视图（无评阅人/派单号）、批量逐条答复、
+    空内容/未知条目拒收、跨单重复交返回已收内容（21 项）
+  - F 回避生效后各单对应条目标撤回、原文与已收答复隐藏、撤回项拒收、
+    编辑台账同样隐藏正文但保留追溯字段（11 项）
+  - G 换审后发新单按当前有效意见重新编号、已收答复随原意见带入、
+    旧单条目号仍指发单时意见、旧单迟交返回已收内容、补派意见交回后再发单
+    重新编号（12 项）
+  - H reseed 后旧单 404、台账清空、号段重新从 RS-001 起（5 项）
+- 额外手工实测：
+  - **重启持久化**：同一 SQLite 文件起新进程，答复单与已收答复完整可查，
+    再交仍判 `already_received`。
+  - **旧库迁移**：用 v1.0 旧 schema 建库启动，自动补 `review_text` 列与三张
+    新表，旧的无文字已交回单不会被发单（409）。
+  - **并发首交**：8 线程同时对同一意见交答复，恰好 1 份 `accepted`，
+    其余 7 份 `already_received`，库内仅 1 行。
 
 ## 五、余项与边界说明
 
 - 单批次模型：库内只维护一个活动批次，换批次用 `/api/admin/reseed` 重置；
   多批次并行可在表上加 `batch_id` 扩展。
 - 同一时刻只允许一个 `running` 换审作业（重复启动返回 409），避免两份补派方案竞争。
-- 未实现身份认证/多用户权限，定位为编辑后台内部接口；上生产需加鉴权与审计日志。
+- 未实现身份认证/多用户权限，定位为编辑后台内部接口；作者端与编辑端的隔离
+  目前只体现在响应字段上（作者接口不含评阅人/派单号，编辑台账接口含），
+  上生产需加鉴权与审计日志。
+- 答复单快照只冻结评阅文字；条目状态、撤回与否实时派生自当前 `assignments`
+  状态，因此回避无需额外回填即对历史单即时生效。
 - 求解器为内存最大流（Edmonds–Karp），面向单批几十到几百稿规模；更大规模可
   换 OR-Tools 最小费用流，接口与目标函数不变。
